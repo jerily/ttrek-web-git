@@ -1,9 +1,9 @@
 {
   "name": "ttrek-web-git",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "UNLICENSED",
   "url": "https://github.com/jerily/ttrek-web-git",
-  "description": "Scoped Git repository synchronization, inspection and S3 persistence for safe Tcl interpreters.",
+  "description": "Git repository records via persist and S3 snapshots for safe Tcl interpreters.",
   "dependencies": {
     "tcl": "^9.1.0",
     "tgit2": "^0.4.0",
@@ -12,6 +12,7 @@
     "pure-tcl-aws-s3": "^1.0.0",
     "thashlib": "^0.1.2"
   },
+  "devDependencies": {"tpersist-sqlite": "^0.1.9"},
   "build": {"default": [
     {"cmd": "cd", "dirname": "$SOURCE_DIR"},
     {"cmd": "make_install", "options": [{"name": "PREFIX", "value": "$INSTALL_DIR"}]}

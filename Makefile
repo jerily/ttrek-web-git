@@ -1,11 +1,12 @@
 PREFIX ?= /usr/local
 TCLSH ?= tclsh9.1
-pkgdir = $(DESTDIR)$(PREFIX)/lib/ttrek-web-git0.1.0
+pkgdir = $(DESTDIR)$(PREFIX)/lib/ttrek-web-git0.2.0
 
 .PHONY: install test
 install:
-	install -d "$(pkgdir)/library" "$(pkgdir)/examples"
+	install -d "$(pkgdir)/sql" "$(pkgdir)/library" "$(pkgdir)/examples"
 	install -m 644 pkgIndex.tcl app.json README.md "$(pkgdir)/"
+	install -m 644 sql/git.json "$(pkgdir)/sql/"
 	install -m 644 library/*.tcl "$(pkgdir)/library/"
 	install -m 644 examples/*.tcl "$(pkgdir)/examples/"
 

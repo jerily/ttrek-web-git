@@ -2,7 +2,7 @@
 # The built-in S3 client accepts a filename for uploads and returns bytes for GET.
 proc ::ttrek::web::git::s3 {client bucket root op key args} {
     switch -- $op {
-        exists - get {return [$client $op $bucket $key]}
+        get {return [$client $op $bucket $key]}
         put {
             set file [file join $root .upload]
             try {
@@ -17,8 +17,8 @@ proc ::ttrek::web::git::s3 {client bucket root op key args} {
 # A snapshot is one S3 object. The first 4 bytes give the big-endian metadata
 # length, followed by UTF-8 list data, a Git pack, and a 32-byte SHA-256 digest.
 # Nothing from the object is sourced or extracted to a supplied filename.
-proc ::ttrek::web::git::key {config name} {
-    return [dict get $config -prefix]/[dict get $config -scope]/$name.gitpack
+proc ::ttrek::web::git::key {config name digest} {
+    return [dict get $config -prefix]/[dict get $config -scope]/$name/$digest.gitpack
 }
 
 proc ::ttrek::web::git::save {config name repo meta} {
@@ -34,25 +34,34 @@ proc ::ttrek::web::git::save {config name repo meta} {
     set pack [::tgit2::pack $repo [lsort -unique [dict values $refs]] $limit]
     set body [binary format Ia*a* $length $header $pack]
     unset pack
+    set state [status $name $repo $meta]
     append body [::thashlib::sha256 $body]
-    if {[catch {{*}[dict get $config -storage] put [key $config $name] $body}]} {
+    set digest [::thashlib::sha256 -hex $body]
+    # Stage the immutable object first. A failed upsert or transaction rollback
+    # keeps the previously committed object reachable from the database.
+    if {[catch {{*}[dict get $config -storage] put [key $config $name $digest] $body}]} {
         fail STORAGE "Repository upload failed"
     }
-    return [status $name $repo $meta]
+    save_record $config $state $digest [string length $body]
+    return $state
 }
 
 proc ::ttrek::web::git::restore {config name repo} {
     set storage [dict get $config -storage]
-    set key [key $config $name]
+    set row [load_record $config $name]
+    if {$row eq {}} {return {}}
+    set digest [dict get $row snapshot_sha256]
+    set key [key $config $name $digest]
     try {
-        if {![{*}$storage exists $key]} {return {}}
         set bytes [{*}$storage get $key]
     } on error {} {fail STORAGE "Repository download failed"}
     if {[string length $bytes] > [dict get $config -max-repository-bytes]} {
         fail LIMIT "Snapshot too large"
     }
     try {
-        if {[binary scan $bytes Iu length] != 1 || $length < 1 || $length > 1048576 ||
+        if {[string length $bytes] != [dict get $row snapshot_bytes] ||
+            [::thashlib::sha256 -hex $bytes] ne $digest ||
+            [binary scan $bytes Iu length] != 1 || $length < 1 || $length > 1048576 ||
             [string length $bytes] < $length + 68 ||
             ![::thashlib::constant_time_equal [string range $bytes end-31 end] \
                 [::thashlib::sha256 [string range $bytes 0 end-32]]]} {
@@ -66,7 +75,11 @@ proc ::ttrek::web::git::restore {config name repo} {
         }
         set meta [metadata $config $name $meta]
         set head refs/heads/[lindex $meta 1]
-        if {![dict exists $refs $head]} {fail INVALID "Missing snapshot branch"}
+        if {$meta ne [list [dict get $row remote_url] [dict get $row branch] [dict get $row depth]] ||
+            ![dict exists $refs $head] || [dict get $refs $head] ne [dict get $row current_oid] ||
+            [dict getdef $refs refs/cache/previous {}] ne [dict get $row previous_oid]} {
+            fail INVALID "Snapshot does not match repository record"
+        }
         dict for {ref id} $refs {
             refname $ref
             oid $id

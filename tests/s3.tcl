@@ -1,16 +1,19 @@
-package require ttrek-web-git 0.1.0
+package require ttrek-web-git 0.2.0
 package require ttrek-web-adapters 0.2.0
 ::tgit2::limits 5000 20000 10485760
-lassign $argv endpoint step live
+source [file join [file dirname [info script]] database.tcl]
+lassign $argv endpoint step path live
+set db [database $path]
 set root [file tempdir]
 set service [::ttrek::web::git::create -directory $root -scope catalog \
     -bucket fixture -prefix snapshots -s3-options [dict create endpoint $endpoint \
         region us-east-1 aws_access_key_id test aws_secret_access_key test max_attempts 1]]
 set child [interp create -safe]
 try {
+    bind_database $child $db
     ::ttrek::web::adapters::install_aliases $child [$service bindings {
         init load-repo save-repo clone fetch log sync read-dir read-file diff
-    }]
+    } $child]
     if {$live eq "live"} {
         interp alias $child json {} ::ttrek::web::core::safe_interp_json
         set in [open [file join [file dirname [info script]] .. examples registry.tcl]]
@@ -66,5 +69,6 @@ try {
 } finally {
     interp delete $child
     $service destroy
+    ::tpersist::db_disconnect $db
     file delete -force $root
 }

@@ -4,7 +4,7 @@ package require thashlib 0.1.2
 
 namespace eval ::ttrek::web::git {
     variable operations {init clone sync fetch status diff read-file read-dir branches tags log list save-repo load-repo}
-    foreach module {policy repository storage} {
+    foreach module {policy repository records storage} {
         source [file join [file dirname [info script]] $module.tcl]
     }
     unset module
@@ -51,15 +51,19 @@ oo::class create ::ttrek::web::git::Service {
     }
     destructor {if {$owned ne {}} {$owned destroy}}
 
-    method bindings {grants} {
+    method bindings {grants {child {}}} {
         foreach op $grants {
             if {$op ni $::ttrek::web::git::operations} {error "Unknown git grant"}
         }
+        if {$child ne {} && ![interp issafe $child]} {error "Expected a safe application interpreter"}
+        if {$child eq {} && ("save-repo" in $grants || "load-repo" in $grants)} {
+            error "Supply the safe interpreter for repository persistence"
+        }
         package require ttrek-web-adapters 0.2.0
-        return [::ttrek::web::adapters::registered_command ttrek-web-git [self] $grants]
+        return [::ttrek::web::adapters::registered_command ttrek-web-git [self] $grants $child]
     }
 
-    method execute {op args} {
+    method execute {child op args} {
         if {$op in {save-repo load-repo} && [dict get $config -storage] eq {}} {
             if {[dict get $config -bucket] eq {}} {
                 ::ttrek::web::git::fail STORAGE "Repository storage unavailable"
@@ -78,11 +82,11 @@ oo::class create ::ttrek::web::git::Service {
             ::ttrek::web::git::fail BUSY "Repository storage busy"
         }
         try {
-            ::ttrek::web::git::dispatch $config $op {*}$args
+            ::ttrek::web::git::dispatch [dict replace $config -child $child] $op {*}$args
         } finally {
             close $channel
             file delete $lock
         }
     }
 }
-package provide ttrek-web-git 0.1.0
+package provide ttrek-web-git 0.2.0

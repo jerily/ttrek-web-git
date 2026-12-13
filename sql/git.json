@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "tables": [{
+    "name": "git_repositories",
+    "columns": {
+      "id": {"type": "integer", "primary_key": true, "auto_increment": true},
+      "repo_scope": {"type": "varchar", "length": 63, "not_null": true},
+      "repo_name": {"type": "varchar", "length": 63, "not_null": true},
+      "remote_url": {"type": "varchar", "length": 512, "not_null": true},
+      "branch": {"type": "varchar", "length": 255, "not_null": true},
+      "depth": {"type": "integer", "not_null": true},
+      "current_oid": {"type": "varchar", "length": 40, "not_null": true},
+      "previous_oid": {"type": "varchar", "length": 40, "not_null": true},
+      "snapshot_sha256": {"type": "varchar", "length": 64, "not_null": true},
+      "snapshot_bytes": {"type": "integer", "not_null": true},
+      "saved_at": {"type": "bigint", "not_null": true}
+    },
+    "unique": [["repo_scope", "repo_name"]]
+  }]
+}
