@@ -1,0 +1,20 @@
+{
+  "name": "ttrek-web-git",
+  "version": "0.3.0",
+  "license": "BSD-3-Clause",
+  "url": "https://github.com/jerily/ttrek-web-git",
+  "description": "Git repository records via persist and S3 snapshots for safe Tcl interpreters.",
+  "dependencies": {
+    "tcl": "^9.1.0",
+    "tgit2": "^0.5.0",
+    "ttrek-web-core": "^0.3.0",
+    "ttrek-web-adapters": "^0.2.0",
+    "pure-tcl-aws-s3": "^1.0.0",
+    "thashlib": "^0.1.2"
+  },
+  "devDependencies": {"tpersist-sqlite": "^0.1.9"},
+  "build": {"default": [
+    {"cmd": "cd", "dirname": "$SOURCE_DIR"},
+    {"cmd": "make_install", "options": [{"name": "PREFIX", "value": "$INSTALL_DIR"}]}
+  ]}
+}

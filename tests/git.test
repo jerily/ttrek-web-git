@@ -1,0 +1,356 @@
+package require tcltest 2
+package require ttrek-web-git 0.3.0
+package require ttrek-web-adapters 0.2.0
+namespace import ::tcltest::*
+
+source [file join [file dirname [info script]] database.tcl]
+set db [database :memory:]
+set root [file dirname [file dirname [file normalize [info script]]]]
+set tmp [file tempdir]
+set remote $tmp/upstream
+set url https://github.com/example/project
+set scope books
+set objects {}
+set transfers {}
+set git [list exec git -C $remote -c user.name=Example -c user.email=test@example.invalid \
+    -c commit.gpgsign=false -c tag.gpgsign=false]
+
+proc commit {path data message} {
+    file mkdir [file dirname $::remote/$path]
+    set f [open $::remote/$path wb]
+    try {puts -nonewline $f $data} finally {close $f}
+    {*}$::git add -A
+    {*}$::git commit -qm $message
+    return [{*}$::git rev-parse HEAD]
+}
+
+proc storage {op key args} {
+    global objects
+    switch -- $op {
+        get {return [dict get $objects $key]}
+        put {dict set objects $key [lindex $args 0]}
+        default {error "Unexpected storage operation"}
+    }
+}
+
+proc service {name args} {
+    global tmp scope
+    set s [::ttrek::web::git::create -directory $tmp/$name {*}[dict merge [dict create -scope $scope] $args]]
+    set child [interp create -safe]
+    bind_database $child $::db
+    ::ttrek::web::adapters::install_aliases $child [$s bindings $::ttrek::web::git::operations $child]
+    interp alias $child json {} ::ttrek::web::core::safe_interp_json
+    set ::services($child) $s
+    return $child
+}
+
+proc run {child args} {interp eval $child [list git {*}$args]}
+proc code {child args} {
+    if {![catch {run $child {*}$args} msg opts]} {return OK}
+    return [dict get $opts -errorcode]
+}
+
+# Only substitute the transport destination. Exercise real download, commit
+# resolution, tree I/O, pack import, pack export and reference updates offline.
+rename ::tgit2::fetch ::tgit2::native_fetch
+proc ::tgit2::fetch {repo url ref depth bytes timeout} {
+    lappend ::transfers [list $url $ref $depth]
+    if {$url ni {https://github.com/example/project.git https://github.com/jerily/ttrek-registry.git https://git.example.org/example/project.git}} {
+        error "Unexpected network destination"
+    }
+    ::tgit2::native_fetch $repo $::remote $ref 0 $bytes $timeout
+}
+
+file mkdir $remote
+{*}$git init -q -b trunk
+set one [commit docs/page "one\n" First]
+{*}$git tag -a v1 -m Release
+{*}$git branch topic/first
+set child [service first -storage ::storage -s3-options {secret do-not-leak}]
+
+test safety-1 {Default policy rejects non-HTTPS and inexact domains before transport} -body {
+    set denied 0
+    foreach bad {
+        file:///tmp/repo git@github.com:x/y https://user@github.com/x/y
+        http://github.com/x/y https://github.com.evil.example/a/b https://a.github.com/a/b
+        https://github.com:443/a/b https://github.com/a/b?opt https://github.com/a/b#frag
+        https://github.com/a/%2e%2e https://127.0.0.1/a/b https://github.com/a/..
+        https://github.com/a/b/../c https://github.com/a/b// https://github.com./a/b
+    } {
+        if {[lrange [code $child clone $bad sample] 0 1] eq {TTREK GIT}} {incr denied}
+    }
+    list $denied $transfers [run $child list]
+} -result {15 {} {}}
+
+test safety-2 {Explicit capabilities and no native commands in the safe child} -body {
+    set reader [interp create -safe]
+    ::ttrek::web::adapters::install_aliases $reader [$services($child) bindings {list status}]
+    set result [list [code $reader init sample] [code $reader destroy] [code $reader save-repo sample] \
+        [interp eval $reader {concat [info commands ::tgit2::*] [info commands exec] [info commands open]}]]
+    interp delete $reader
+    set result
+} -result {{TTREK GIT DENIED} {TTREK GIT DENIED} {TTREK GIT DENIED} {}}
+
+test safety-3 {Names, depths, flags and pinned remotes are checked} -body {
+    set pinned [service pinned -repositories [dict create registry $url]]
+    list [code $child init ../escape] [code $child clone $url a -depth 0] \
+        [code $child clone $url a -depth 101] [code $child clone $url a -force] \
+        [code $pinned clone $url wrong] [code $pinned clone https://github.com/other/project registry] \
+        [code $pinned init registry] $transfers
+} -result {{TTREK GIT NAME} {TTREK GIT LIMIT} {TTREK GIT LIMIT} {TTREK GIT USAGE} {TTREK GIT DENIED} {TTREK GIT DENIED} {TTREK GIT DENIED} {}}
+
+test clone-1 {Clone depth, default branch and optional explicit branch} -body {
+    set initial [run $child clone $url sample]
+    set custom [service custom -allowed-domains {git.example.org}]
+    run $custom clone https://git.example.org/example/project alt -depth 3 -branch topic/first
+    list [dict get $initial current] [dict get $initial branch] $transfers \
+        [run $child list] [code $child clone $url sample] [run $child read-file sample docs/page]
+} -result [list $one trunk {{https://github.com/example/project.git HEAD 1} {https://git.example.org/example/project.git refs/heads/topic/first 3}} sample {TTREK GIT EXISTS} "one\n"]
+
+test aliases-1 {Only the approved alias can request its credential} -body {
+    set pinned [service auth -repositories [dict create sample $url] -credentials {sample {reader synthetic}}]
+    rename ::tgit2::fetch_https ::tgit2::original_https
+    proc ::tgit2::fetch_https {repo url ref depth bytes timeout var} {
+        upvar 1 $var pair
+        if {$pair ne {reader synthetic} || $url ne "$::url.git"} {error "Wrong credentials"}
+        ::tgit2::native_fetch $repo $::remote $ref 0 $bytes $timeout
+    }
+    try {
+        list [run $pinned availability] [code $pinned clone another] \
+            [code $pinned clone https://github.com/example/other sample] \
+            [dict get [run $pinned clone sample] current] [dict get [run $pinned sync sample] changed] \
+            [dict get [run $pinned fetch sample v1] id]
+    } finally {
+        rename ::tgit2::fetch_https {}
+        rename ::tgit2::original_https ::tgit2::fetch_https
+    }
+} -result [list 1 {TTREK GIT DENIED} {TTREK GIT DENIED} $one 0 $one]
+
+test safety-4 {Unsafe paths, hidden config and original error options stay private} -body {
+    set errors {}
+    foreach bad [list .git/config docs/../page /tmp/file docs//page "a\x00b" {a\b}] {
+        lappend errors [lindex [code $child read-file sample $bad] end]
+    }
+    set data [interp eval $child {
+        catch {git read-file sample missing} msg opts
+        list $msg $opts
+    }]
+    list $errors [string match *do-not-leak* $data] [string match *$tmp* $data] \
+        [dict exists [lindex $data 1] -during] [code $child diff sample HEAD HEAD~1]
+} -result {{PATH PATH PATH PATH PATH PATH} 0 0 0 {TTREK GIT REF}}
+
+proc record {child name} {
+    interp eval $child [list set alias $name]
+    interp eval $child {
+        set query [persist db_where [persist db_select git_repositories] -expr {repo_scope = :scope AND repo_name = :name}]
+        set rows [dict get [persist db_execute $query -params [dict create scope books name $alias]] rows]
+        if {[llength $rows] != 1} {error "Expected a single repository record"}
+        lindex $rows 0
+    }
+}
+
+test storage-1 {Save a first baseline and load it without transport} -body {
+    set cold [service cold -storage ::storage]
+    set missing [run $cold load-repo sample]
+    set saved [run $child save-repo sample]
+    set loaded [run $cold load-repo sample]
+    set row [record $cold sample]
+    set key git/books/sample/[dict get $row snapshot_sha256].gitpack
+    list $missing [dict exists $objects $key] [expr {$saved eq $loaded}] [run $cold read-file sample docs/page] \
+        [code $cold load-repo sample] [llength $transfers]
+} -result [list {} 1 1 "one\n" {TTREK GIT EXISTS} 2]
+
+file link -symbolic $remote/link docs/page
+set two [commit docs/page "two\n" Second]
+{*}$git tag v2
+file delete $remote/docs/page
+set three [commit docs/raw [binary decode hex 00ff01] Third]
+
+test sync-1 {Detect updated refs, deletion and binary data after restoring} -body {
+    set result [run $cold sync sample]
+    set noop [run $cold sync sample]
+    list [dict get $result previous] [dict get $result current] [dict get $result changed] \
+        [dict get $noop changed] [dict get [run $cold status sample] previous] \
+        [run $cold diff sample $one trunk] [binary encode hex [run $cold read-file sample docs/raw -binary]] \
+        [code $cold read-file sample docs/raw] [code $cold read-file sample link]
+} -result [list $one $three 1 0 $one {{status deleted path docs/page} {status added path docs/raw} {status added path link}} 00ff01 {TTREK GIT ENCODING} {TTREK GIT REPOSITORY}]
+
+test fetch-1 {Fetch tags and branches, diff and read without advancing HEAD} -body {
+    foreach ref {v1 refs/tags/v2 topic/first} {set fetched [run $cold fetch sample $ref]}
+    list [run $cold branches sample] [run $cold tags sample] \
+        [run $cold diff sample [dict get $fetched ref] v2] [string match {*+two*} [run $cold diff sample v1 v2 -patch]] \
+        [run $cold read-file sample docs/page -ref v2] [dict get [run $cold status sample] current] \
+        [lmap row [run $cold log sample -limit 2] {dict get $row summary}] \
+        [lmap row [run $cold read-dir sample -recursive] {dict get $row path}]
+} -result [list {topic/first trunk} {v1 v2} {{status modified path docs/page} {status added path link}} 1 "two\n" $three {Third Second} {docs docs/raw link}]
+
+test records-1 {Brokered save participates in the app transaction and rollback preserves the old snapshot} -body {
+    set saved [record $cold sample]
+    ::tpersist::db_begin $db
+    try {
+        run $cold save-repo sample
+        set pending [record $cold sample]
+    } finally {::tpersist::db_rollback $db}
+    set fresh [service rollback -storage ::storage]
+    list [expr {[dict get $saved id] == [dict get $pending id]}] \
+        [dict get $pending remote_url] [dict get $pending branch] [dict get $pending depth] \
+        [dict get $pending previous_oid] [dict get $pending current_oid] \
+        [expr {[dict get $saved snapshot_sha256] ne [dict get $pending snapshot_sha256]}] \
+        [dict get [run $fresh load-repo sample] current]
+} -result [list 1 $url.git trunk 1 $one $three 1 $one]
+
+test records-2 {Database failures are private and cannot advance the last saved record} -body {
+    set denied [service no-db -storage ::storage]
+    set failed [interp eval $cold {
+        rename ::persist ::original_persist
+        proc ::persist args {error "private connection details"}
+        try {
+            catch {git save-repo sample} msg opts
+            list [dict get $opts -errorcode] [string match *private* [list $msg $opts]]
+        } finally {
+            rename ::persist {}
+            rename ::original_persist ::persist
+        }
+    }]
+    ::ttrek::web::adapters::bind_persist $denied {error unavailable}
+    list $failed [code $denied load-repo sample] [dict get [record $cold sample] current_oid]
+} -result [list {{TTREK GIT PERSIST} 0} {TTREK GIT PERSIST} $one]
+
+test storage-2 {Round trip includes branches, tags, previous and current} -body {
+    set next [service next -storage ::storage]
+    run $cold save-repo sample
+    set loaded [run $next load-repo sample]
+    list [dict get $loaded current] [dict get $loaded previous] [run $next tags sample] \
+        [run $next read-file sample docs/page -ref topic/first] [run $next diff sample v1 v2]
+} -result [list $three $one {v1 v2} "one\n" {{status modified path docs/page} {status added path link}}]
+
+test storage-3 {Corruption and alias substitution fail without publishing a repository} -body {
+    set reader [service corrupt -storage ::storage]
+    set key git/books/sample/[dict get [record $reader sample] snapshot_sha256].gitpack
+    set good [dict get $objects $key]
+    set row [dict remove [record $reader sample] id]
+    dict set row repo_name wrong
+    ::tpersist::db_execute $db [::tpersist::db_values [::tpersist::db_insert git_repositories] $row]
+    set wrong git/books/wrong/[dict get $row snapshot_sha256].gitpack
+    dict set objects $wrong $good
+    dict set objects $key [string range $good 0 end-1]
+    set result [list [code $reader load-repo wrong] [code $reader load-repo sample] [run $reader list]]
+    dict set objects $key $good
+    dict unset objects $wrong
+    set result
+} -result {{TTREK GIT INVALID} {TTREK GIT INVALID} {}}
+
+test storage-4 {Changed policy applies on restore and on every use of a local cache} -body {
+    set denied [service deny -storage ::storage -allowed-domains {}]
+    set locked [service cold -storage ::storage -allowed-domains {}]
+    list [code $denied load-repo sample] [code $locked sync sample] [run $locked list] \
+        [code $locked read-file sample docs/raw]
+} -result {{TTREK GIT DOMAIN} {TTREK GIT DOMAIN} {} {TTREK GIT DOMAIN}}
+
+test storage-5 {Each local repository has an independent object and storage failures are explicit} -body {
+    set direct [service direct -storage ::storage]
+    set empty [run $direct init local]
+    run $direct save-repo local
+    set check [service check -storage ::storage]
+    set loaded [run $check load-repo local]
+    set offline [service offline]
+    set broken [service broken -storage {error secret-error}]
+    list [expr {$empty eq $loaded}] [run $check read-dir local] [code $check sync local] \
+        [code $offline load-repo sample] [code $broken load-repo sample] [dict size $objects]
+} -result {1 {} {TTREK GIT REMOTE} {TTREK GIT STORAGE} {TTREK GIT STORAGE} 3}
+
+test records-3 {The same alias in another scope has a separate row and snapshot} -body {
+    set other [service second -scope stories -storage ::storage]
+    set first [run $other load-repo sample]
+    run $other init sample
+    run $other save-repo sample
+    set fresh [service other-fresh -scope stories -storage ::storage]
+    list $first [dict get [run $fresh load-repo sample] url] [dict get [record $child sample] remote_url]
+} -result [list {} {} $url.git]
+
+test records-4 {A missing object and a mismatched row both fail closed} -body {
+    set fresh [service mismatch -storage ::storage]
+    set row [record $fresh sample]
+    set key git/books/sample/[dict get $row snapshot_sha256].gitpack
+    set good [dict get $objects $key]
+    dict unset objects $key
+    set missing [code $fresh load-repo sample]
+    dict set objects $key $good
+    ::tpersist::db_begin $db
+    try {
+        interp eval $fresh {
+            set update [persist db_values [persist db_update git_repositories] {branch other}]
+            persist db_execute [persist db_where $update -expr {repo_name = 'sample'}]
+        }
+        list $missing [code $fresh load-repo sample] [run $fresh list]
+    } finally {::tpersist::db_rollback $db}
+} -result {{TTREK GIT STORAGE} {TTREK GIT INVALID} {}}
+
+test records-5 {A failed upload cannot create a database record} -body {
+    set bad [service upload-error -storage {error offline}]
+    run $bad init unsaved
+    list [code $bad save-repo unsaved] [run $child load-repo unsaved]
+} -result {{TTREK GIT STORAGE} {}}
+
+test limits-1 {Limit errors leave no partial checkout or partial results} -body {
+    set limited [service limited -max-file-bytes 2 -max-entries 1 -max-repositories 1]
+    run $limited clone $url sample
+    set tiny [service tiny -max-repository-bytes 1]
+    list [code $limited read-dir sample] [code $limited read-file sample docs/raw] \
+        [code $limited init other] [code $tiny clone $url sample] [run $tiny list]
+} -result {{TTREK GIT LIMIT} {TTREK GIT LIMIT} {TTREK GIT LIMIT} {TTREK GIT LIMIT} {}}
+
+test sync-2 {A failed download never advances the current tip} -body {
+    set before [run $cold status sample]
+    set remote $tmp/missing
+    set result [code $cold sync sample]
+    set remote $tmp/upstream
+    list $result [expr {$before eq [run $cold status sample]}]
+} -result {{TTREK GIT REPOSITORY} 1}
+
+# Run the catalog consumer in an actual safe interpreter, one cache per job.
+proc publish {batch} {
+    if {$::reject} {error "publish failed"}
+    dict for {key value} [dict get $batch upserts] {dict set ::catalog $key $value}
+    foreach key [dict get $batch withdrawals] {dict unset ::catalog $key}
+}
+proc job {name} {
+    set child [service $name -storage ::storage -repositories {registry https://github.com/jerily/ttrek-registry}]
+    interp alias $child publish {} publish
+    set in [open $::root/examples/registry.tcl]
+    try {interp eval $child [read $in]} finally {close $in}
+    interp eval $child {::registry::refresh publish}
+}
+set catalog {}
+set reject 0
+commit alpha/1.0/demo.sh {echo hello} Script
+commit alpha/1.0/ttrek.json {{"name":"alpha","version":"1.0","scripts":{"demo":{"file":"demo.sh"}}}} Recipe
+
+test catalog-1 {Initial import, patch-only edit, failed publication, retry and no-op} -body {
+    set initial [job first-job]
+    commit alpha/1.0/change.diff [binary decode hex 00ff01] Patch
+    set reject 1
+    set failed [catch {job second-job}]
+    set reject 0
+    set retry [job third-job]
+    set noop [job fourth-job]
+    list [dict get $initial updated] $failed [dict get $retry updated] [dict get $noop updated] \
+        [dict get $catalog alpha/1.0 scripts demo.sh] [binary encode hex [dict get $catalog alpha/1.0 patches change.diff]]
+} -result {1 1 1 0 {echo hello} 00ff01}
+
+test catalog-2 {New and withdrawn versions change together} -body {
+    file delete $remote/alpha/1.0/ttrek.json
+    commit alpha/2.0/ttrek.json {{"name":"alpha","version":"2.0"}} Publish
+    set result [job fifth-job]
+    list [dict get $result updated] [dict get $result withdrawn] [dict keys $catalog]
+} -result {1 1 alpha/2.0}
+
+foreach child [array names services] {
+    interp delete $child
+    $services($child) destroy
+}
+::tpersist::db_disconnect $db
+file delete -force $tmp
+set failed $::tcltest::numTests(Failed)
+cleanupTests
+exit [expr {$failed != 0}]

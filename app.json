@@ -1,0 +1,12 @@
+{
+  "format": "ttrek-web-app/1",
+  "package": "ttrek-web-git",
+  "summary": "Synchronize and inspect Git repositories from private background tasks.",
+  "service": "background",
+  "safeInterp": {
+    "command": "git",
+    "target": "::ttrek::web::git::safe_interp_git"
+  },
+  "routerMiddleware": [],
+  "routes": []
+}
